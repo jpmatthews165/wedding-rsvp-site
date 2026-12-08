@@ -1,6 +1,13 @@
 // POST /api/design — design changes (code) requested from the website editor.
 // Admins only. Talks to GitHub with a token limited to this repo:
+//   { action: 'chat',    message, id? }           → business-analyst conversation before
+//                                                    any code (api/_analyst.js): asks a few
+//                                                    plain questions, then writes a brief.
+//                                                    No id starts a new request ('planning').
+//   { action: 'build',   id }                      → the brief is agreed: starts the workflow
+//                                                    (developer → QA → preview)
 //   { action: 'create',  request, followUpOf? }   → starts the "Design change" workflow
+//                                                    directly (followUpOf: a tweak to a built one)
 //   { action: 'create',  kind: 'cleanup', cleanup: { content, bases, desktop, phone, note } }
 //                                                  → "Clean up": Claude Code rebuilds those
 //                                                    sections as clean responsive code plus a
@@ -15,6 +22,7 @@
 // Required Vercel environment variables:
 //   GITHUB_DESIGN_TOKEN — fine-grained token for this repo with Actions, Contents
 //                         and Pull requests: read & write (Metadata: read).
+//   ANTHROPIC_API_KEY   — for the business-analyst chat.
 // Optional: GITHUB_REPO (default jpmatthews165/wedding-rsvp-site),
 //           VERCEL_AUTOMATION_BYPASS_SECRET (set automatically when Vercel's
 //           "Protection Bypass for Automation" is on) so previews open without a Vercel login.
@@ -25,6 +33,8 @@ import { verifyAdminToken, bearerToken } from './_admin.js';
 import { getDb, readJsonBody } from './_lib.js';
 import { applyPatch, cleanPatch } from '../src/content/designPatch.js';
 import { sectionLabel } from '../src/content/schema.js';
+import { adminName } from '../src/adminConfig.js';
+import { analystTurn, describeSections } from './_analyst.js';
 
 const REPO = process.env.GITHUB_REPO || 'jpmatthews165/wedding-rsvp-site';
 const WORKFLOW = 'design-change.yml';
@@ -36,6 +46,37 @@ const PENDING = 'src/content/designPending.json';
 const HERE = process.env.VERCEL_GIT_COMMIT_REF || '';
 const BASE = /^feature\/[A-Za-z0-9._-]+$/.test(HERE) ? HERE : 'main';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const newId = () => `${new Date().toISOString().slice(5, 10).replace('-', '')}-${randomBytes(3).toString('hex')}`;
+const QA_MARK = /\n*QA report:\n/;
+
+// The last published changes, so the analyst and the developer don't undo them.
+export const recentDecisions = async (col, excludeId) => {
+  const snap = await col.orderBy('createdAt', 'desc').limit(40).get();
+  return snap.docs.map((s) => s.data())
+    .filter((d) => d.state === 'published' && d.id !== excludeId)
+    .slice(0, 10)
+    .map((d) => {
+      const date = d.createdAt?.toDate?.().toISOString().slice(0, 10) || '';
+      const what = (d.brief?.match(/What you asked for:\s*(.+)/)?.[1] || d.text || '').replace(/\s+/g, ' ').slice(0, 200);
+      const done = (d.summary || '').replace(/\s+/g, ' ').slice(0, 200);
+      return `- ${date} (${adminName(d.by)}): ${what}${done ? ` — done: ${done}` : ''}`;
+    }).join('\n');
+};
+
+// What the developer builds from: the agreed brief, the conversation, recent decisions.
+export const buildRequest = (d, decisions) => {
+  const talk = (d.messages || []).map((m) => `${m.role === 'assistant' ? 'Analyst' : adminName(m.by)}: ${m.text}`).join('\n');
+  return [
+    `Brief agreed with ${adminName(d.by)}:`,
+    d.brief,
+    '',
+    'The conversation it came from (for context; the brief wins where they differ):',
+    talk.slice(-5000),
+    '',
+    'Recent design decisions (don\'t undo these unless the brief says to):',
+    decisions || '(none)',
+  ].join('\n').slice(0, 11500);
+};
 
 const gh = async (path, { method = 'GET', body } = {}) => {
   const res = await fetch(`https://api.github.com${path}`, {
@@ -84,7 +125,7 @@ const dispatch = (doc, attempt, request, followUp, payload = '') => gh(`/repos/$
 
 // Works out where a request is now: working → ready (with preview) → published/discarded, or failed.
 const refresh = async (ref, d) => {
-  if (['published', 'discarded'].includes(d.state)) return d;
+  if (['published', 'discarded', 'planning'].includes(d.state)) return d;
   const update = {};
 
   // 1. Latest workflow run for this request's latest attempt.
@@ -139,7 +180,10 @@ const refresh = async (ref, d) => {
     else {
       // 3. Vercel's preview for the branch's latest commit.
       const commit = await gh(`/repos/${REPO}/commits/${pr.head.sha}`);
-      update.summary = commit.commit.message.split('\n\n').slice(2).join('\n\n').replace(/\n*Co-Authored-By:.*$/s, '').trim() || d.summary || '';
+      const body = commit.commit.message.split('\n\n').slice(2).join('\n\n').replace(/\n*Co-Authored-By:.*$/s, '').trim();
+      const [summary, qa = ''] = body.split(QA_MARK);
+      update.summary = summary.trim() || d.summary || '';
+      update.qa = qa.trim();
       const deps = await gh(`/repos/${REPO}/deployments?sha=${pr.head.sha}&per_page=5`);
       let state = 'building';
       for (const dep of deps) {
@@ -169,13 +213,15 @@ const refresh = async (ref, d) => {
 };
 
 const publicView = (d) => ({
-  id: d.id, text: d.text, by: d.by, state: d.state, attempt: d.attempt, kind: d.kind || 'design', base: d.base || 'main',
-  history: d.history || [], reason: d.reason || '', summary: d.summary || '',
+  id: d.id, text: d.text, by: d.by, byName: adminName(d.by), state: d.state, attempt: d.attempt, kind: d.kind || 'design', base: d.base || 'main',
+  history: (d.history || []).map((h) => ({ ...h, byName: adminName(h.by) })), reason: d.reason || '', summary: d.summary || '', qa: d.qa || '',
+  messages: (d.messages || []).map((m) => ({ role: m.role, text: m.text, byName: m.role === 'assistant' ? 'Claude' : adminName(m.by), at: m.at || null })),
+  brief: d.brief || '', analystStatus: d.analystStatus || '',
   previewUrl: withBypass(d.previewUrl || ''), prUrl: d.prUrl || '', runUrl: d.runUrl || '',
   createdAt: d.createdAt?.toMillis?.() || null,
 });
 
-export const config = { maxDuration: 30 };
+export const config = { maxDuration: 60 };
 
 export default async function handler(req, res) {
   if (req.method !== 'POST') { res.setHeader('Allow', 'POST'); return res.status(405).json({ error: 'Method not allowed' }); }
@@ -206,11 +252,68 @@ export default async function handler(req, res) {
       const text = `${all ? 'The whole site' : labels.join(', ')}${note ? ` (${note})` : ''}`.slice(0, 1500);
       const request = `Clean up these sections: ${bases.map((b, i) => `${labels[i]} (id ${content.sections[Number(b.split('.')[1])].id})`).join('; ')}.${note ? `\n\nThe couple's note: ${note}` : ''}`;
 
-      const id = `${new Date().toISOString().slice(5, 10).replace('-', '')}-${randomBytes(3).toString('hex')}`;
+      const id = newId();
       const doc = { id, text, by: user.email, branch: `design/${id}`, base: BASE, kind: 'cleanup', attempt: 1, state: 'working', history: [], createdAt: FieldValue.serverTimestamp() };
       await dispatch(doc, 1, request, false, payload);
       await col.doc(id).set(doc);
       return res.status(200).json({ ok: true, id });
+    }
+
+    if (body.action === 'chat') {
+      const message = String(body.message || '').trim();
+      if (message.length < 2 || message.length > 2000) return res.status(400).json({ error: 'Write a message of up to 2000 characters.' });
+      if (!process.env.ANTHROPIC_API_KEY) return res.status(500).json({ error: 'Claude isn’t set up yet (missing ANTHROPIC_API_KEY in Vercel).' });
+
+      let ref;
+      let d;
+      if (body.id) {
+        ref = col.doc(String(body.id));
+        const snap = await ref.get();
+        if (!snap.exists) return res.status(404).json({ error: 'Request not found.' });
+        d = snap.data();
+        if (d.state !== 'planning') return res.status(400).json({ error: 'This one is already being built. Use “Ask for a tweak” instead.' });
+      } else {
+        const id = newId();
+        d = { id, text: message, by: user.email, branch: `design/${id}`, base: BASE, kind: 'design', attempt: 0, state: 'planning', messages: [], brief: '', analystStatus: '', history: [], createdAt: FieldValue.serverTimestamp() };
+        ref = col.doc(id);
+        await ref.set(d);
+      }
+      const mine = { role: 'user', by: user.email, text: message, at: Date.now() };
+      await ref.set({ messages: FieldValue.arrayUnion(mine), updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+
+      const [published, decisions] = await Promise.all([
+        getDb().doc('settings/content').get().then((s) => s.data()?.content).catch(() => null),
+        recentDecisions(col, d.id).catch(() => ''),
+      ]);
+      let turn;
+      try {
+        turn = await analystTurn({ messages: [...(d.messages || []), mine], siteSections: describeSections(published), recentDecisions: decisions });
+      } catch (err) {
+        console.error('analyst failed', err);
+        return res.status(502).json({ error: 'Claude couldn’t answer just now. Please send that again.', id: d.id });
+      }
+      const theirs = { role: 'assistant', by: 'claude', text: turn.reply, at: Date.now() };
+      await ref.set({
+        messages: FieldValue.arrayUnion(theirs),
+        analystStatus: turn.status,
+        // Keep the last agreed brief while they keep chatting; replace it when there's a new one.
+        ...(turn.status === 'ready' ? { brief: turn.brief } : turn.status === 'asking' ? {} : { brief: '' }),
+        updatedAt: FieldValue.serverTimestamp(),
+      }, { merge: true });
+      return res.status(200).json({ ok: true, id: d.id });
+    }
+
+    if (body.action === 'build') {
+      const ref = col.doc(String(body.id || ''));
+      const snap = await ref.get();
+      if (!snap.exists) return res.status(404).json({ error: 'Request not found.' });
+      const d = snap.data();
+      if (d.state !== 'planning') return res.status(400).json({ error: 'This one is already being built.' });
+      if (!d.brief || d.analystStatus !== 'ready') return res.status(400).json({ error: 'There’s no plan to build yet. Keep chatting until Claude writes one.' });
+      const decisions = await recentDecisions(col, d.id).catch(() => '');
+      await dispatch(d, 1, buildRequest(d, decisions), false);
+      await ref.set({ state: 'working', attempt: 1, builtBy: user.email, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+      return res.status(200).json({ ok: true, id: d.id });
     }
 
     if (body.action === 'create') {
@@ -224,13 +327,14 @@ export default async function handler(req, res) {
         const d = snap.data();
         if (['published', 'discarded'].includes(d.state)) return res.status(400).json({ error: 'That change is already finished. Start a new request.' });
         const attempt = (d.attempt || 1) + 1;
-        const combined = `Original request: ${d.text}\n\nFollow-up from ${user.email}: ${request}`;
+        const original = d.brief ? `Brief agreed earlier:\n${d.brief}` : `Original request: ${d.text}`;
+        const combined = `${original}\n\nFollow-up from ${adminName(user.email)} after seeing the preview (adjust the existing change): ${request}`;
         await dispatch({ ...d, by: user.email }, attempt, combined, true); // a clean-up reuses the request stored on its branch
         await ref.set({ attempt, state: 'working', reason: '', previewUrl: '', history: FieldValue.arrayUnion({ text: request, by: user.email, at: Date.now() }), updatedAt: FieldValue.serverTimestamp() }, { merge: true });
         return res.status(200).json({ ok: true, id: d.id });
       }
 
-      const id = `${new Date().toISOString().slice(5, 10).replace('-', '')}-${randomBytes(3).toString('hex')}`;
+      const id = newId();
       const doc = { id, text: request, by: user.email, branch: `design/${id}`, base: BASE, kind: 'design', attempt: 1, state: 'working', history: [], createdAt: FieldValue.serverTimestamp() };
       await dispatch(doc, 1, request, false);
       await col.doc(id).set(doc);

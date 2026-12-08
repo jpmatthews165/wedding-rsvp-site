@@ -1,7 +1,7 @@
 // Scope guard for design-change requests. Runs in CI after Claude Code edits
 // the files and BEFORE anything is committed. Exits non-zero (and prints a
 // GitHub ::error annotation the editor shows to Sneha) if the change:
-//   - touches any file outside the allowed visual files,
+//   - touches any file outside the allowed look-related files (scope.mjs),
 //   - adds network/storage/HTML-injection/dynamic code,
 //   - imports a package other than react / lucide-react,
 //   - removes safeUrl() link protection.
@@ -19,7 +19,7 @@ const changed = git('diff', '--cached', '--name-status', '-M', base).trim().spli
 for (const line of changed) {
   const [status, ...paths] = line.split('\t');
   for (const p of paths) {
-    if (!isAllowed(p)) problems.push(`Not allowed to change ${p} (only the guest site's visual files can change).`);
+    if (!isAllowed(p)) problems.push(`Not allowed to change ${p} (only files about how the site looks can change).`);
   }
   if (status.startsWith('D')) problems.push(`Not allowed to delete ${paths[0]}.`);
 }

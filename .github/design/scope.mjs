@@ -2,14 +2,18 @@
 // Shared by the guard (.github/design/guard.mjs) and the Claude Code
 // permission flags in .github/workflows/design-change.yml. Keep them in sync.
 //
-// Rule of thumb: how the GUEST site looks — yes. How anything works — no.
+// Rule of thumb: how the GUEST site looks, and the editor tools for changing how it
+// looks (format bar, fonts, theme, styles) — yes. How anything else works (RSVPs,
+// guest data, sign-in, the API, publishing, this pipeline) — no.
 
 // Files (or new files) Claude may edit. Matched against repo-relative paths.
 export const ALLOWED = [
+  // Guest site look
   /^src\/site\/Site\.jsx$/,
   /^src\/site\/RevealOnScroll\.jsx$/,
   /^src\/site\/CoverImage\.jsx$/,
   /^src\/site\/ThemeStyle\.jsx$/,
+  /^src\/site\/SectionBackground\.jsx$/,
   /^src\/site\/sections\/[A-Za-z0-9]+\.jsx$/,   // section components, incl. new ones
   /^src\/components\/[A-Za-z0-9]+\.jsx$/,        // e.g. ParallaxBackground
   /^src\/index\.css$/,
@@ -17,15 +21,26 @@ export const ALLOWED = [
   /^src\/content\/defaultContent\.js$/,
   /^src\/content\/theme\.js$/,                  // palettes & font choices
   /^tailwind\.config\.js$/,
+  // Editor features about looks (e.g. a line-spacing control): how styles are stored,
+  // validated and applied, and the editor controls that set them.
+  /^src\/content\/fieldStyle\.js$/,
+  /^src\/content\/readingOrder\.js$/,
+  /^src\/site\/editing\.jsx$/,
+  /^src\/site\/DragLayer\.jsx$/,
+  /^src\/site\/phoneLayout\.js$/,
+  /^src\/admin\/editor\/FormatBar\.jsx$/,
+  /^src\/admin\/editor\/FontPicker\.jsx$/,
+  /^src\/admin\/editor\/ThemePanel\.jsx$/,
+  /^src\/admin\/editor\/ImageAdjust\.jsx$/,
+  /^src\/admin\/editor\/FieldForm\.jsx$/,
+  /^src\/admin\/editor\/googleFonts\.json$/,
 ];
 
-// Inside allowed folders but still off-limits (behaviour / editor wiring).
+// Inside allowed folders but still off-limits (behaviour / data / publishing).
 export const PROTECTED = [
   /^src\/site\/sections\/useRsvp\.js$/,
-  /^src\/site\/editing\.jsx$/,
   /^src\/site\/PreviewFrame\.jsx$/,
   /^src\/site\/PublicSite\.jsx$/,
-  /^src\/site\/DragLayer\.jsx$/,
 ];
 
 // Written by the pipeline itself (.github/design/pending.mjs), never by Claude:

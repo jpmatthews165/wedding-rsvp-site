@@ -1,7 +1,10 @@
 # Design changes requested from the website editor ("Design changes" tab).
 # Started only by /api/design (needs the GITHUB_DESIGN_TOKEN in Vercel) or by a
-# repo collaborator. Claude Code may edit ONLY the guest site's visual files;
+# repo collaborator. Claude Code may edit ONLY look-related files (scope.mjs);
 # .github/design/guard.mjs enforces that before anything is committed.
+# Steps: developer (Claude Code) → scope guard → build → code checks and before/after
+# screenshots → QA reviewer (Claude Code, may fix small things) → guard + build again
+# → commit with the QA report (shown in the editor next to the preview).
 # Nothing here touches main: the result is pushed to its own design/* branch,
 # Vercel builds a preview, and it only goes live when approved in the editor.
 name: Design change (Claude)
@@ -30,7 +33,7 @@ concurrency:
 jobs:
   change:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 40
     env:
       # Inputs are only ever read through env vars (never ${{ }} in scripts) so
       # request text can't inject shell commands.
@@ -49,7 +52,7 @@ jobs:
         run: |
           [[ "$BRANCH" =~ ^design/[a-z0-9-]{4,48}$ ]] || { echo "::error title=Design change::Invalid branch name."; exit 1; }
           [[ "$REQUEST_ID" =~ ^[a-z0-9-]{4,40}$ ]] || { echo "::error title=Design change::Invalid request id."; exit 1; }
-          [ ${#REQUEST} -le 4000 ] || { echo "::error title=Design change::Request is too long."; exit 1; }
+          [ ${#REQUEST} -le 12000 ] || { echo "::error title=Design change::Request is too long."; exit 1; }
           [[ "$KIND" =~ ^(design|cleanup)$ ]] || { echo "::error title=Design change::Invalid kind."; exit 1; }
           [[ "$BASE_REF" =~ ^(main|feature/[A-Za-z0-9._-]+)$ ]] || { echo "::error title=Design change::Design changes can only start from main or a feature branch."; exit 1; }
           [ ${#PAYLOAD} -le 60000 ] || { echo "::error title=Design change::The clean-up request is too big. Pick fewer sections."; exit 1; }
@@ -101,9 +104,10 @@ jobs:
             echo "</request>"
           } > "$RUNNER_TEMP/request.txt"
 
+          source .github/design/rules.sh
           SYSTEM_PROMPT="$(cat .github/design/prompt.md)"
           EXTRA_ALLOWED=()
-          BUDGET=4
+          BUDGET=5
           if [ "$KIND" = "cleanup" ]; then
             SYSTEM_PROMPT="$SYSTEM_PROMPT"$'\n\n'"$(cat .github/design/cleanup.md)"
             EXTRA_ALLOWED=("Edit(design-patch.json)")
@@ -115,15 +119,8 @@ jobs:
             --model opus \
             --permission-mode dontAsk \
             --tools "Read,Glob,Grep,Edit,Write" \
-            --allowedTools "Read" "Glob" "Grep" \
-              "Edit(src/site/*.jsx)" "Edit(src/site/sections/*.jsx)" "Edit(src/components/*.jsx)" \
-              "Edit(src/index.css)" "Edit(tailwind.config.js)" \
-              "Edit(src/content/schema.js)" "Edit(src/content/defaultContent.js)" "Edit(src/content/theme.js)" \
-              "${EXTRA_ALLOWED[@]}" \
-            --disallowedTools "Bash" "WebFetch" "WebSearch" \
-              "Edit(src/site/editing.jsx)" "Edit(src/site/PreviewFrame.jsx)" "Edit(src/site/PublicSite.jsx)" "Edit(src/site/DragLayer.jsx)" \
-              "Edit(src/site/sections/useRsvp.js)" "Edit(api/**)" "Edit(src/admin/**)" "Edit(.github/**)" \
-              "Edit(src/content/designPending.json)" "Edit(src/content/designPatch.js)" \
+            --allowedTools "Read" "Glob" "Grep" "${EDIT_RULES[@]}" "${EXTRA_ALLOWED[@]}" \
+            --disallowedTools "${DENY_RULES[@]}" \
             --max-budget-usd "$BUDGET" \
             --no-session-persistence \
             --output-format json > "$RUNNER_TEMP/claude.json" || true
@@ -160,6 +157,79 @@ jobs:
         run: |
           npm run build || { echo "::error title=Design change failed::The change didn't build, so it was not published. Try rephrasing the request."; exit 1; }
 
+      # ---- QA: code checks, before/after screenshots, then a QA reviewer -------------
+      - name: QA - collect the change, code checks and the developer's notes
+        run: |
+          QA="$RUNNER_TEMP/qa"; mkdir -p "$QA/shots"
+          cp "$RUNNER_TEMP/request.txt" "$QA/request.txt"
+          cp "$RUNNER_TEMP/summary.txt" "$QA/developer-summary.txt"
+          git diff --cached "origin/$BASE_REF" > "$QA/change.diff"
+          { npm run lint 2>&1 || echo "LINT FAILED (exit $?)"; } | tail -150 > "$QA/checks.txt"
+          : > "$QA/screens.txt"
+
+      - name: QA - build the site as it was before
+        continue-on-error: true
+        run: |
+          git worktree add -q "$RUNNER_TEMP/before" "origin/$BASE_REF"
+          ln -s "$PWD/node_modules" "$RUNNER_TEMP/before/node_modules"
+          (cd "$RUNNER_TEMP/before" && npx vite build --outDir "$RUNNER_TEMP/dist-before" >/dev/null) \
+            || echo "Could not build the old version for comparison." >> "$RUNNER_TEMP/qa/screens.txt"
+
+      - name: QA - screenshots (desktop and phone, before and after)
+        continue-on-error: true
+        env:
+          PW_DIR: ${{ runner.temp }}/pw
+        run: |
+          npm install --prefix "$PW_DIR" --no-audit --no-fund --silent playwright@1.65.2
+          (cd "$PW_DIR" && npx playwright install --with-deps chromium >/dev/null)
+          QA="$RUNNER_TEMP/qa"
+          [ -d "$RUNNER_TEMP/dist-before" ] && { timeout 300 node .github/design/screens.mjs "$RUNNER_TEMP/dist-before" "$QA/shots" before || echo "Before screenshots failed." >> "$QA/screens.txt"; }
+          timeout 300 node .github/design/screens.mjs dist "$QA/shots" after || echo "After screenshots failed." >> "$QA/screens.txt"
+          ls "$QA/shots"
+
+      - name: QA - review (Claude Code)
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          source .github/design/rules.sh
+          QA="$RUNNER_TEMP/qa"
+          npx -y @anthropic-ai/claude-code@2.1.307 -p "Review the change. The QA folder is $QA (request.txt, developer-summary.txt, change.diff, checks.txt, screens.txt, shots/)." \
+            --append-system-prompt "$(cat .github/design/qa.md)" \
+            --add-dir "$QA" \
+            --model opus \
+            --permission-mode dontAsk \
+            --tools "Read,Glob,Grep,Edit,Write" \
+            --allowedTools "Read" "Glob" "Grep" "${EDIT_RULES[@]}" \
+            --disallowedTools "${DENY_RULES[@]}" \
+            --max-budget-usd 3 \
+            --no-session-persistence \
+            --output-format json > "$RUNNER_TEMP/qa.json" || true
+          node -e '
+            const fs = require("fs");
+            let r = {};
+            try { r = JSON.parse(fs.readFileSync(process.env.RUNNER_TEMP + "/qa.json", "utf8")); } catch {}
+            let text = String(r.result || "").replace(/^```[a-z]*\n?|```$/gm, "").trim();
+            if (!/^RESULT:/m.test(text)) text = "RESULT: CONCERNS\n- The automatic review did not finish, so check the preview carefully on a phone and a computer.";
+            fs.writeFileSync(process.env.RUNNER_TEMP + "/qa-report.txt", text.slice(text.search(/^RESULT:/m)).slice(0, 2500));
+          '
+          echo "QA report:"; cat "$RUNNER_TEMP/qa-report.txt"
+
+      - name: QA - recheck after fixes
+        run: |
+          git add -A
+          node .github/design/guard.mjs "origin/$BASE_REF"
+          npm run build >/dev/null || { echo "::error title=Design change failed::The change didn't build after review, so it was not published. Try rephrasing the request."; exit 1; }
+          npm run lint >/dev/null || { echo "::error title=Design change failed::The change didn't pass the automatic code checks, so it was not published. Try rephrasing the request."; exit 1; }
+
+      - name: QA - keep screenshots with the run
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qa-${{ inputs.request_id }}-attempt-${{ inputs.attempt }}
+          path: ${{ runner.temp }}/qa
+          retention-days: 14
+          if-no-files-found: ignore
+
       - name: Commit and push to the request's branch
         run: |
           # Authored as the repo owner (as in the existing history) so Vercel builds
@@ -170,6 +240,8 @@ jobs:
             printf 'Design: %s\n\n' "$(printf '%s' "$REQUEST" | head -c 60 | tr '\r\n' '  ')"
             printf 'Requested by %s from the website editor (%s).\n\n' "$REQUESTED_BY" "$REQUEST_ID"
             cat "$RUNNER_TEMP/summary.txt"
+            printf '\n\nQA report:\n'
+            cat "$RUNNER_TEMP/qa-report.txt"
             printf '\n\nCo-Authored-By: Claude <noreply@anthropic.com>\n'
           } > "$RUNNER_TEMP/message.txt"
           git commit -q -F "$RUNNER_TEMP/message.txt"

@@ -37,6 +37,7 @@ Merging this code before steps 1–2 will break RSVPs on the live site, because 
    - **GitHub → Settings → Developer settings → Fine-grained tokens → Generate:** repository access *only* `wedding-rsvp-site`; permissions **Actions, Contents, Pull requests: Read and write**; **Checks, Commit statuses, Deployments: Read**. Add it in Vercel as `GITHUB_DESIGN_TOKEN` (Production + Preview).
    - **Vercel → Settings → Deployment Protection → Protection Bypass for Automation → enable**, so preview links open without a Vercel login.
    - Redeploy.
+   - Each design change runs a planning chat, a developer step (capped at $5) and a QA step with screenshots (capped at $3), so a typical request costs a few dollars of Claude API credit and 5–15 minutes of GitHub Actions time.
 7. **Optional cleanup**: *Authentication → Sign-in method* → disable **Anonymous** (no longer used).
 
 ## Editing the website
