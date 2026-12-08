@@ -91,6 +91,7 @@ export default function DesignPanel({ getToken, onApplyPatch }) {
   const [pendingNew, setPendingNew] = useState('');  // first message while the new thread is created
   const [busy, setBusy] = useState('');       // '' | 'create' | `${action}:${id}`
   const [error, setError] = useState('');
+  const [itemError, setItemError] = useState({ id: '', message: '' }); // shown on that request's card
   const [followUp, setFollowUp] = useState({}); // id -> text
   const [reply, setReply] = useState({});       // id -> text (planning threads)
   const [confirming, setConfirming] = useState(null);
@@ -138,7 +139,13 @@ export default function DesignPanel({ getToken, onApplyPatch }) {
   const act = async (key, body, after) => {
     setBusy(key);
     setError('');
-    try { const data = await call(body); after?.(data); await load(); } catch (err) { setError(err.message); await load(); } finally { setBusy(''); }
+    setItemError({ id: '', message: '' });
+    const id = body.id || body.followUpOf || '';
+    try { const data = await call(body); after?.(data); await load(); } catch (err) {
+      // Show the problem next to the button that was pressed, not at the top of the list.
+      if (id) setItemError({ id, message: err.message }); else setError(err.message);
+      await load();
+    } finally { setBusy(''); }
   };
 
   const startNew = () => {
@@ -231,6 +238,8 @@ export default function DesignPanel({ getToken, onApplyPatch }) {
                   {it.state === 'failed' && it.reason && <p className="text-xs text-[#a3401f]">{it.reason}</p>}
                 </>
               )}
+
+              {itemError.id === it.id && itemError.message && <p className="text-xs text-[#a3401f] bg-[#fbe8e1] rounded-lg p-2.5">{itemError.message}</p>}
 
               {it.state === 'ready' && (
                 <div className="flex flex-wrap gap-2 pt-1">

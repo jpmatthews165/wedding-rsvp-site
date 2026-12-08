@@ -419,6 +419,7 @@ export default async function handler(req, res) {
     console.error('design failed', err);
     if (err.status === 401 || err.status === 403) return res.status(500).json({ error: 'The GitHub token in Vercel is missing a permission or has expired.' });
     if (err.status === 404) return res.status(500).json({ error: 'GitHub couldn’t find the repo or the Design change workflow. Is it merged into main?' });
-    return res.status(500).json({ error: 'Something went wrong talking to GitHub. Please try again.' });
+    if (err.status === 422) return res.status(500).json({ error: `GitHub refused to start the change: ${err.message}` });
+    return res.status(500).json({ error: `Something went wrong${err.status ? ' talking to GitHub' : ''}: ${String(err.message || err).slice(0, 200)}. Please try again.` });
   }
 }
